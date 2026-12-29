@@ -141,6 +141,29 @@ jobs:
             echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
           fi
 
+      - name: Check the version and signing key
+        run: |
+          python3 - "${{ steps.get_version.outputs.version }}" <<'EOF'
+          import base64, json, pathlib, sys
+
+          def key_id(encoded):
+              lines = base64.b64decode(encoded).decode().splitlines()
+              return base64.b64decode(lines[1])[2:10]
+
+          config = json.load(open("src-tauri/tauri.conf.json"))
+          if sys.argv[1] != "v" + config["version"]:
+              sys.exit(f"Releasing {sys.argv[1]}, but the launcher is {config['version']}")
+
+          # Launchers refuse an update that isn't signed with the key they know.
+          signatures = list(pathlib.Path("artifacts").rglob("*.sig"))
+          if not signatures:
+              sys.exit("The build made no signatures")
+          expected = key_id(config["plugins"]["updater"]["pubkey"])
+          for path in signatures:
+              if key_id(path.read_text()) != expected:
+                  sys.exit(f"{path} is signed with a different key than pubkey in tauri.conf.json")
+          EOF
+
       - name: Create Release
         id: create_release
         uses: actions/create-release@v1
@@ -158,7 +181,7 @@ jobs:
             - **Linux**: Download the `.deb` package or `.AppImage`
             
             ### Changes
-            - See the [changelog](CHANGELOG.md) for details
+            - See the [changelog](https://github.com/${{ github.repository }}/blob/${{ steps.get_version.outputs.version }}/CHANGELOG.md) for details
             
             ### Installation
             1. Download the appropriate file for your operating system
@@ -198,6 +221,7 @@ jobs:
           # Get current date in ISO format
           PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
           
+          # GitHub replaces the spaces in asset names with dots, so the URLs do too.
           # Initialize latest.json
           cat > latest.json << EOF
           {
@@ -222,7 +246,7 @@ jobs:
               cat >> latest.json << EOF
                 "windows-x86_64": {
                   "signature": "$SIGNATURE",
-                  "url": "https://github.com/${{ github.repository }}/releases/download/$VERSION/$(basename "$WINDOWS_FILE")"
+                  "url": "https://github.com/${{ github.repository }}/releases/download/$VERSION/$(basename "$WINDOWS_FILE" | tr ' ' '.')"
                 }
           EOF
               FIRST_PLATFORM=false
@@ -241,7 +265,7 @@ jobs:
               cat >> latest.json << EOF
                 "linux-x86_64": {
                   "signature": "$SIGNATURE",
-                  "url": "https://github.com/${{ github.repository }}/releases/download/$VERSION/$(basename "$LINUX_FILE")"
+                  "url": "https://github.com/${{ github.repository }}/releases/download/$VERSION/$(basename "$LINUX_FILE" | tr ' ' '.')"
                 }
           EOF
               FIRST_PLATFORM=false
@@ -321,9 +345,6 @@ jobs:
             fi
           }
           
-          # Upload latest.json first (important for updater)
-          upload_file "latest.json"
-          
           # Upload non-macOS artifacts first
           find ./artifacts -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.msi" -o -name "*.exe" \) | while read -r file; do
             upload_file "$file"
@@ -342,3 +363,6 @@ jobs:
               upload_file "$sig_file"
             fi
           done
+
+          # Last, so launchers never see an update before its files are there
+          upload_file "latest.json"
