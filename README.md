@@ -17,7 +17,8 @@ A modern, feature-rich launcher for Arma 3 built with Tauri, Vue 3, and TypeScri
 - **Custom Startup Parameters** for advanced launch options
 
 ### 🔧 Mod Management
-- **Automatic Mod Scanning** for both local and Steam Workshop mods
+- **Automatic Mod Scanning** for both local and Steam Workshop mods; Workshop scenarios and compositions are left out
+- **Workshop Titles** from the mod's files, Steam's own folders or, for mods without a usable name, Steam's public Workshop API
 - **Mod Enable/Disable** with persistent state management
 - **Mod Information Display** including size, type, and modification date
 - **Extension Detection** for identifying mod capabilities (DLLs)
@@ -25,8 +26,10 @@ A modern, feature-rich launcher for Arma 3 built with Tauri, Vue 3, and TypeScri
 
 ### 📦 Automatic Mod Updates (Forge Framework)
 - **Custom Forge Mod Support** for framework-specific modifications
-- **Google Cloud Storage Integration** for reliable mod distribution
-- **Remote Version Checking** against cloud-hosted Forge mod repositories
+- **GitHub Releases** as the source: publishing a [Forge release](https://github.com/InnovativeDevSolutions/forge/releases) makes it available in the launcher
+- **Checksum Verification** of every download before the installed mod is replaced
+- **Keeps Your Files**: `config.toml`, logs and other files you added to a mod folder survive an update; `addons` and `keys` are replaced
+- **Server Mod** (`@forge_server`) is only updated where it is already installed
 - **Automatic Download & Installation** of Forge framework mod updates
 - **ZIP Extraction** with intelligent folder structure handling
 - **Registry Tracking** for installed Forge mod versions and metadata
@@ -35,7 +38,7 @@ A modern, feature-rich launcher for Arma 3 built with Tauri, Vue 3, and TypeScri
 - **Startup Update Checking** when auto-updates are enabled
 - **Manual Override** always available regardless of auto-update setting
 
-> **Note**: Auto-update functionality is specifically designed for custom Forge framework mods hosted on Google Cloud Storage. Steam Workshop mods are managed separately through Steam's own update mechanisms.
+> **Note**: Auto-update functionality is specifically designed for custom Forge framework mods published as GitHub releases. Steam Workshop mods are managed separately through Steam's own update mechanisms.
 
 ### 🎯 Mod Presets
 - **Save & Load Presets** for different mod configurations
