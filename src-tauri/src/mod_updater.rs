@@ -224,6 +224,15 @@ pub async fn check_mod_updates(
     ))
 }
 
+/// Launchers up to 0.1.3 saved the whole version file, `{"version": "0.3.0"}`,
+/// in place of the version.
+fn saved_version(saved: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(saved)
+        .ok()
+        .and_then(|file| file.get("version")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| saved.trim().to_string())
+}
+
 fn compare_versions(
     local_registry: &LocalModRegistry,
     remote_versions: &HashMap<String, RemoteModVersion>,
@@ -243,7 +252,7 @@ fn compare_versions(
             .mods
             .get(mod_name)
             .filter(|_| is_installed)
-            .map(|m| m.version.clone());
+            .map(|m| saved_version(&m.version));
         let needs_update = current_version.as_ref() != Some(&remote_version.version);
 
         update_info.push(ModUpdateInfo {
@@ -830,6 +839,10 @@ mod tests {
         fs::create_dir(arma.0.join("@forge_client")).unwrap();
         assert!(!check("2.0.0")[0].needs_update);
         assert!(check("0.3.0")[0].needs_update);
+
+        let old = &check("{\r\n  \"version\": \"0.3.0\"\r\n}")[0];
+        assert!(old.needs_update);
+        assert_eq!(old.current_version.as_deref(), Some("0.3.0"));
     }
 
     #[test]
