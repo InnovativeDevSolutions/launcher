@@ -62,36 +62,22 @@ fn query_server(address: &str) -> String {
     get_server_info(address)
 }
 
+/// Async so that it doesn't run on the main thread, which has to stay free to
+/// show the folder picker.
 #[tauri::command]
-fn select_directory(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Duration;
+async fn select_directory(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
 
-    let result = Arc::new(Mutex::new(None));
-    let result_clone = Arc::clone(&result);
-
-    app_handle
-        .dialog()
-        .file()
-        .set_title("Select Arma 3 Root Directory")
-        .pick_folder(move |folder_path| {
-            let mut result = result_clone.lock().unwrap();
-            *result = folder_path.map(|p| p.to_string());
-        });
-
-    // Wait for the dialog to complete (simple polling approach)
-    for _ in 0..100 {
-        // Wait up to 10 seconds
-        thread::sleep(Duration::from_millis(100));
-        let result_guard = result.lock().unwrap();
-        if result_guard.is_some() {
-            return Ok(result_guard.clone());
-        }
-    }
-
-    Ok(None)
+    tokio::task::spawn_blocking(move || {
+        app_handle
+            .dialog()
+            .file()
+            .set_title("Select Folder")
+            .blocking_pick_folder()
+            .map(|folder| folder.to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to open the folder picker: {}", e))
 }
 
 fn get_settings_path(app_handle: &AppHandle) -> Result<std::path::PathBuf, String> {
