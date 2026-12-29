@@ -7,7 +7,39 @@ use std::path::Path;
 use tauri::{AppHandle, Emitter};
 use tokio_stream::StreamExt;
 
-const BUCKET_BASE_URL: &str = "https://mod.innovativedevsolutions.org";
+/// The latest published Forge release (drafts and pre-releases are left out).
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/InnovativeDevSolutions/forge/releases/latest";
+
+/// GitHub refuses API requests without a user agent.
+const USER_AGENT: &str = concat!("Forge-Launcher/", env!("CARGO_PKG_VERSION"));
+
+/// Mods the launcher keeps up to date. A release holds one
+/// `@<mod>-<version>.zip` for each.
+const MOD_NAMES: [&str; 3] = ["forge_client", "forge_mod", "forge_server"];
+
+/// Only servers and hosts need this mod, so it is updated where it is already
+/// installed and never offered to other players.
+const SERVER_MOD: &str = "forge_server";
+
+/// Folders that always match the release exactly. Anything else the player
+/// added to a mod folder (config.toml, logs, ...) is kept.
+const REPLACED_FOLDERS: [&str; 2] = ["addons", "keys"];
+
+#[derive(Deserialize, Debug)]
+struct GithubRelease {
+    tag_name: String,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize, Debug)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    /// `sha256:<hex>`
+    digest: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RemoteModVersion {
@@ -35,6 +67,7 @@ pub struct ModUpdateInfo {
     pub needs_update: bool,
     pub is_new_mod: bool,
     pub download_url: String,
+    pub checksum: Option<String>,
     pub size: Option<u64>,
 }
 
@@ -108,97 +141,125 @@ fn save_local_mod_registry(
     Ok(())
 }
 
-/// Fetch remote mod versions from the bucket
-pub async fn fetch_remote_mod_versions() -> Result<HashMap<String, RemoteModVersion>, String> {
-    let client = reqwest::Client::new();
-    let mut remote_versions = HashMap::new();
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+}
 
-    // Define the mod version files to check
-    let version_files = [
-        ("forge_client", "forge_client_version.json"),
-        ("forge_mod", "forge_mod_version.json"),
-        ("forge_phone", "forge_phone_version.json"),
-        ("forge_server", "forge_server_version.json"),
-    ];
+/// Pick the mod downloads out of a release.
+fn mods_in_release(release: &GithubRelease) -> Result<HashMap<String, RemoteModVersion>, String> {
+    let version = release.tag_name.trim_start_matches('v');
+    let mut mods = HashMap::new();
 
-    for (mod_name, version_file) in &version_files {
-        let url = format!("{}/{}", BUCKET_BASE_URL, version_file);
-
-        match client.get(&url).send().await {
-            Ok(response) if response.status().is_success() => {
-                match response.text().await {
-                    Ok(version_text) => {
-                        // Parse version (assuming it's just a simple string or JSON)
-                        let version = version_text.trim().trim_matches('"').to_string();
-
-                        // Construct download URL for the corresponding ZIP file
-                        let download_url = match *mod_name {
-                            "forge_client" => format!("{}/forge_client.zip", BUCKET_BASE_URL),
-                            "forge_mod" => format!("{}/forge_mod.zip", BUCKET_BASE_URL),
-                            "forge_phone" => format!("{}/forge_phone.zip", BUCKET_BASE_URL),
-                            "forge_server" => format!("{}/forge_server.zip", BUCKET_BASE_URL),
-                            _ => continue,
-                        };
-
-                        remote_versions.insert(
-                            mod_name.to_string(),
-                            RemoteModVersion {
-                                name: mod_name.to_string(),
-                                version,
-                                download_url,
-                                checksum: None, // We'll calculate this after download if needed
-                                size: None,     // We'll get this from response headers if available
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to read version for {}: {}", mod_name, e);
-                    }
-                }
-            }
-            Ok(_) => {
-                eprintln!("Failed to fetch version for {}: HTTP error", mod_name);
-            }
-            Err(e) => {
-                eprintln!("Network error fetching version for {}: {}", mod_name, e);
-            }
+    for mod_name in MOD_NAMES {
+        let file_name = format!("@{}-{}.zip", mod_name, version);
+        if let Some(asset) = release.assets.iter().find(|a| a.name == file_name) {
+            mods.insert(
+                mod_name.to_string(),
+                RemoteModVersion {
+                    name: mod_name.to_string(),
+                    version: version.to_string(),
+                    download_url: asset.browser_download_url.clone(),
+                    checksum: asset
+                        .digest
+                        .as_deref()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .map(str::to_lowercase),
+                    size: Some(asset.size),
+                },
+            );
         }
     }
 
-    Ok(remote_versions)
+    if mods.is_empty() {
+        return Err(format!(
+            "Forge release {} has no mod downloads",
+            release.tag_name
+        ));
+    }
+
+    Ok(mods)
+}
+
+/// Fetch the mod versions in the latest GitHub release
+pub async fn fetch_remote_mod_versions() -> Result<HashMap<String, RemoteModVersion>, String> {
+    let response = http_client()?
+        .get(LATEST_RELEASE_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach GitHub: {}", e))?;
+
+    let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err("GitHub is limiting requests from this connection. Try again later.".into());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub answered with HTTP {}", status));
+    }
+
+    let release: GithubRelease = response
+        .json()
+        .await
+        .map_err(|e| format!("Failed to read the release from GitHub: {}", e))?;
+
+    mods_in_release(&release)
 }
 
 /// Check which mods need updates
 pub async fn check_mod_updates(
     registry_path: &Path,
-    _arma3_directory: &str,
+    arma3_directory: &str,
 ) -> Result<Vec<ModUpdateInfo>, String> {
     let local_registry = load_local_mod_registry(registry_path)?;
     let remote_versions = fetch_remote_mod_versions().await?;
 
+    Ok(compare_versions(
+        &local_registry,
+        &remote_versions,
+        Path::new(arma3_directory),
+    ))
+}
+
+fn compare_versions(
+    local_registry: &LocalModRegistry,
+    remote_versions: &HashMap<String, RemoteModVersion>,
+    arma3_directory: &Path,
+) -> Vec<ModUpdateInfo> {
     let mut update_info = Vec::new();
 
-    for (mod_name, remote_version) in &remote_versions {
-        let current_version = local_registry.mods.get(mod_name).map(|m| m.version.clone());
-        let needs_update = match &current_version {
-            Some(local_ver) => local_ver != &remote_version.version,
-            None => true, // New mod
-        };
+    for (mod_name, remote_version) in remote_versions {
+        let is_installed = arma3_directory.join(format!("@{}", mod_name)).is_dir();
+        if mod_name == SERVER_MOD && !is_installed {
+            continue;
+        }
 
-        let is_new_mod = current_version.is_none();
+        // A mod whose folder is gone has to be installed again, whatever the
+        // registry says.
+        let current_version = local_registry
+            .mods
+            .get(mod_name)
+            .filter(|_| is_installed)
+            .map(|m| m.version.clone());
+        let needs_update = current_version.as_ref() != Some(&remote_version.version);
 
         update_info.push(ModUpdateInfo {
             mod_name: mod_name.clone(),
             current_version,
             remote_version: remote_version.version.clone(),
             needs_update,
-            is_new_mod,
+            is_new_mod: !is_installed,
             download_url: remote_version.download_url.clone(),
+            checksum: remote_version.checksum.clone(),
             size: remote_version.size,
         });
     }
 
-    Ok(update_info)
+    update_info.sort_by(|a, b| a.mod_name.cmp(&b.mod_name));
+    update_info
 }
 
 /// Download and extract a mod with progress tracking
@@ -208,7 +269,7 @@ pub async fn download_and_install_mod(
     mod_info: &ModUpdateInfo,
     app_handle: Option<AppHandle>,
 ) -> Result<(), String> {
-    let client = reqwest::Client::new();
+    let client = http_client()?;
 
     // Emit initial progress
     if let Some(ref handle) = app_handle {
@@ -244,6 +305,7 @@ pub async fn download_and_install_mod(
 
     // Download with progress tracking
     let mut downloaded = 0u64;
+    let mut reported = 0u64;
     let mut bytes_vec = Vec::new();
     let mut stream = response.bytes_stream();
     let mut hasher = Sha256::new();
@@ -264,8 +326,9 @@ pub async fn download_and_install_mod(
 
         // Emit progress updates
         if let Some(ref handle) = app_handle {
-            if downloaded % (512 * 1024) == 0 || downloaded == total_size {
+            if downloaded - reported >= 512 * 1024 || downloaded == total_size {
                 // Every 512KB
+                reported = downloaded;
                 let _ = handle.emit(
                     "mod-update-progress",
                     ModUpdateProgress {
@@ -290,6 +353,9 @@ pub async fn download_and_install_mod(
     // Calculate checksum of downloaded file (already calculated during download)
     let checksum = format!("{:x}", hasher.finalize());
 
+    // Nothing installed has been touched yet, so a bad download changes nothing.
+    verify_download(mod_info, downloaded, &checksum)?;
+
     // Emit extraction start
     if let Some(ref handle) = app_handle {
         let _ = handle.emit(
@@ -305,27 +371,25 @@ pub async fn download_and_install_mod(
         );
     }
 
-    // Create mod directory in Arma 3 folder
+    let arma3_path = Path::new(arma3_directory);
     let mod_folder_name = format!("@{}", mod_info.mod_name);
-    let mod_path = Path::new(arma3_directory).join(&mod_folder_name);
+    let mod_path = arma3_path.join(&mod_folder_name);
 
-    // Remove existing mod directory if it exists
-    if mod_path.exists() {
-        fs::remove_dir_all(&mod_path).map_err(|e| {
-            format!(
-                "Failed to remove existing mod directory {}: {}",
-                mod_folder_name, e
-            )
-        })?;
-    }
-
-    // Extract the ZIP file
-    extract_zip(
+    // Unpack beside the installed mod, then swap the two folders. If anything
+    // fails before the swap, the installed mod is still complete.
+    let new_path = arma3_path.join(format!("{}.new", mod_folder_name));
+    remove_folder(&new_path)?;
+    let installed = extract_zip(
         &bytes,
-        &mod_path,
+        &new_path,
         mod_info.mod_name.clone(),
         app_handle.clone(),
-    )?;
+    )
+    .and_then(|_| replace_mod_folder(&mod_path, &new_path));
+    if let Err(e) = installed {
+        let _ = remove_folder(&new_path);
+        return Err(e);
+    }
 
     // Emit installation progress
     if let Some(ref handle) = app_handle {
@@ -386,6 +450,87 @@ pub async fn download_and_install_mod(
         );
     }
 
+    Ok(())
+}
+
+/// Compare a finished download with what GitHub says it should be
+fn verify_download(mod_info: &ModUpdateInfo, size: u64, checksum: &str) -> Result<(), String> {
+    let size_ok = mod_info.size.is_none_or(|expected| expected == size);
+    let checksum_ok = mod_info
+        .checksum
+        .as_deref()
+        .is_none_or(|expected| expected.eq_ignore_ascii_case(checksum));
+
+    if size_ok && checksum_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "The download of {} is incomplete or damaged. Try again.",
+            mod_info.mod_name
+        ))
+    }
+}
+
+fn remove_folder(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        fs::remove_dir_all(path)
+            .map_err(|e| format!("Failed to remove {}: {}", path.display(), e))?;
+    }
+    Ok(())
+}
+
+/// Put `new_path` in the place of `mod_path`, keeping the player's own files
+fn replace_mod_folder(mod_path: &Path, new_path: &Path) -> Result<(), String> {
+    if !mod_path.exists() {
+        return fs::rename(new_path, mod_path)
+            .map_err(|e| format!("Failed to install {}: {}", mod_path.display(), e));
+    }
+
+    copy_missing_files(mod_path, new_path, &REPLACED_FOLDERS)
+        .map_err(|e| format!("Failed to keep files from {}: {}", mod_path.display(), e))?;
+
+    let old_path = mod_path.with_extension("old");
+    remove_folder(&old_path)?;
+    fs::rename(mod_path, &old_path).map_err(|e| {
+        format!(
+            "Failed to replace {}. Close Arma 3 and try again. ({})",
+            mod_path.display(),
+            e
+        )
+    })?;
+
+    if let Err(e) = fs::rename(new_path, mod_path) {
+        let _ = fs::rename(&old_path, mod_path);
+        return Err(format!("Failed to install {}: {}", mod_path.display(), e));
+    }
+
+    // The new version is in place, so leftovers are not worth failing over.
+    if let Err(e) = remove_folder(&old_path) {
+        eprintln!("{}", e);
+    }
+    Ok(())
+}
+
+/// Copy everything in `from` that `to` does not have, except the folders in `skip`
+fn copy_missing_files(from: &Path, to: &Path, skip: &[&str]) -> std::io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if skip
+            .iter()
+            .any(|s| name.to_string_lossy().eq_ignore_ascii_case(s))
+        {
+            continue;
+        }
+
+        let target = to.join(&name);
+        if entry.path().is_dir() {
+            fs::create_dir_all(&target)?;
+            copy_missing_files(&entry.path(), &target, &[])?;
+        } else if !target.exists() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
     Ok(())
 }
 
@@ -570,9 +715,184 @@ pub async fn update_all_mods(
             }
             Err(e) => {
                 eprintln!("Failed to update {}: {}", mod_info.mod_name, e);
+                updated_mods.push(format!("Failed to update {}: {}", mod_info.mod_name, e));
             }
         }
     }
 
     Ok(updated_mods)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("forge-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            let path = self.0.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn read(&self, file: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(file)).ok()
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn release(files: &[&str]) -> GithubRelease {
+        GithubRelease {
+            tag_name: "v2.0.0".into(),
+            assets: files
+                .iter()
+                .map(|name| GithubAsset {
+                    name: name.to_string(),
+                    browser_download_url: format!("https://example.test/{}", name),
+                    size: 3,
+                    digest: Some("sha256:ABC".into()),
+                })
+                .collect(),
+        }
+    }
+
+    const ALL_FILES: [&str; 4] = [
+        "@forge_client-2.0.0.zip",
+        "@forge_mod-2.0.0.zip",
+        "@forge_server-2.0.0.zip",
+        "forge_server_x64.dll",
+    ];
+
+    fn registry(mod_name: &str, version: &str) -> LocalModRegistry {
+        let mut registry = LocalModRegistry::default();
+        registry.mods.insert(
+            mod_name.into(),
+            LocalModVersion {
+                name: mod_name.into(),
+                version: version.into(),
+                checksum: None,
+                installed_path: String::new(),
+                last_updated: String::new(),
+            },
+        );
+        registry
+    }
+
+    #[test]
+    fn reads_the_mods_from_a_release() {
+        let mods = mods_in_release(&release(&ALL_FILES)).unwrap();
+        assert_eq!(mods.len(), 3);
+        assert_eq!(mods["forge_client"].version, "2.0.0");
+        assert_eq!(mods["forge_client"].checksum.as_deref(), Some("abc"));
+        assert!(mods_in_release(&release(&["notes.txt"])).is_err());
+    }
+
+    #[test]
+    fn offers_the_server_mod_only_where_it_is_installed() {
+        let arma = TempFolder::new();
+        let remote = mods_in_release(&release(&ALL_FILES)).unwrap();
+        let names = |arma: &Path| -> Vec<String> {
+            compare_versions(&LocalModRegistry::default(), &remote, arma)
+                .into_iter()
+                .map(|m| m.mod_name)
+                .collect()
+        };
+
+        assert_eq!(names(&arma.0), ["forge_client", "forge_mod"]);
+        fs::create_dir(arma.0.join("@forge_server")).unwrap();
+        assert_eq!(
+            names(&arma.0),
+            ["forge_client", "forge_mod", "forge_server"]
+        );
+    }
+
+    #[test]
+    fn updates_old_and_missing_mods_only() {
+        let arma = TempFolder::new();
+        let remote = mods_in_release(&release(&ALL_FILES[..1])).unwrap();
+        let check =
+            |version: &str| compare_versions(&registry("forge_client", version), &remote, &arma.0);
+
+        assert!(check("2.0.0")[0].needs_update, "folder is missing");
+        fs::create_dir(arma.0.join("@forge_client")).unwrap();
+        assert!(!check("2.0.0")[0].needs_update);
+        assert!(check("0.3.0")[0].needs_update);
+    }
+
+    #[test]
+    fn rejects_a_damaged_download() {
+        let remote = mods_in_release(&release(&ALL_FILES[..1])).unwrap();
+        let info = &compare_versions(&LocalModRegistry::default(), &remote, Path::new("none"))[0];
+        assert!(verify_download(info, 3, "abc").is_ok());
+        assert!(verify_download(info, 2, "abc").is_err());
+        assert!(verify_download(info, 3, "abd").is_err());
+    }
+
+    #[test]
+    fn keeps_the_players_files() {
+        let arma = TempFolder::new();
+        arma.write("@forge_server/config.toml", "mine");
+        arma.write("@forge_server/logs/actor.log", "log");
+        arma.write("@forge_server/mod.cpp", "old");
+        arma.write("@forge_server/addons/removed.pbo", "old");
+        arma.write("@forge_server/keys/old.bikey", "old");
+        arma.write("@forge_server.new/mod.cpp", "new");
+        arma.write("@forge_server.new/addons/main.pbo", "new");
+
+        replace_mod_folder(
+            &arma.0.join("@forge_server"),
+            &arma.0.join("@forge_server.new"),
+        )
+        .unwrap();
+
+        let read = |file: &str| arma.read(&format!("@forge_server/{}", file));
+        assert_eq!(read("config.toml").as_deref(), Some("mine"));
+        assert_eq!(read("logs/actor.log").as_deref(), Some("log"));
+        assert_eq!(read("mod.cpp").as_deref(), Some("new"));
+        assert_eq!(read("addons/main.pbo").as_deref(), Some("new"));
+        assert_eq!(read("addons/removed.pbo"), None);
+        assert_eq!(read("keys/old.bikey"), None);
+        assert_eq!(fs::read_dir(&arma.0).unwrap().count(), 1);
+    }
+
+    /// Downloads the real latest release: `cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn installs_the_latest_release() {
+        let arma = TempFolder::new();
+        arma.write("@forge_server/config.toml", "mine");
+        let registry_path = arma.0.join("data/registry.json");
+        let arma3 = arma.0.to_str().unwrap();
+
+        let messages = update_all_mods(&registry_path, arma3, None).await.unwrap();
+        println!("{:#?}", messages);
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|m| !m.starts_with("Failed")));
+
+        for mod_name in MOD_NAMES {
+            assert!(arma.0.join(format!("@{}/mod.cpp", mod_name)).is_file());
+            assert!(arma.0.join(format!("@{}/addons", mod_name)).is_dir());
+        }
+        assert!(arma.0.join("@forge_server/forge_server_x64.dll").is_file());
+        assert_eq!(
+            arma.read("@forge_server/config.toml").as_deref(),
+            Some("mine")
+        );
+
+        let updates = check_mod_updates(&registry_path, arma3).await.unwrap();
+        assert!(updates.iter().all(|m| !m.needs_update));
+    }
 }

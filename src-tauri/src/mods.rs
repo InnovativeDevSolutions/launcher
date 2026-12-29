@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -15,11 +17,32 @@ pub struct ModInfo {
     pub extensions: Vec<String>, // Paths to DLL/SO extension files
 }
 
+impl ModInfo {
+    /// The Workshop ID of a mod that has no better name than that ID
+    pub fn unnamed_workshop_id(&self) -> Option<&str> {
+        self.workshop_id.as_deref().filter(|id| *id == self.name)
+    }
+}
+
+fn is_workshop_id(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Workshop downloads also hold scenarios and compositions. Only mods have an
+/// addons folder.
+fn has_addons_folder(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().eq_ignore_ascii_case("addons") && e.path().is_dir())
+    })
+}
+
 fn parse_mod(mod_path: &Path, mod_type: &str, use_meta_name: bool) -> Option<ModInfo> {
     let name = mod_path.file_name()?.to_str()?.to_string();
 
     // Determine workshop_id based on mod_type and name pattern
-    let workshop_id = if mod_type == "workshop" && name.chars().all(|c| c.is_ascii_digit()) {
+    let workshop_id = if mod_type == "workshop" && is_workshop_id(&name) {
         Some(name.clone())
     } else {
         None
@@ -49,6 +72,9 @@ fn parse_mod(mod_path: &Path, mod_type: &str, use_meta_name: bool) -> Option<Mod
 }
 
 pub fn parse_workshop_mod(mod_path: &Path) -> Option<ModInfo> {
+    if !has_addons_folder(mod_path) {
+        return None;
+    }
     parse_mod(mod_path, "workshop", true)
 }
 
@@ -61,7 +87,7 @@ pub fn parse_dlc_mod(mod_path: &Path) -> Option<ModInfo> {
 }
 
 pub fn parse_custom_workshop_mod(mod_path: &Path) -> Option<ModInfo> {
-    parse_mod(mod_path, "workshop", true)
+    parse_workshop_mod(mod_path)
 }
 
 pub fn parse_custom_local_mod(mod_path: &Path) -> Option<ModInfo> {
@@ -69,42 +95,61 @@ pub fn parse_custom_local_mod(mod_path: &Path) -> Option<ModInfo> {
 }
 
 fn get_mod_name_from_meta(mod_path: &Path) -> Option<String> {
-    // Helper function to extract name from a config file
-    let extract_name_from_file = |file_path: &Path| -> Option<String> {
-        if let Ok(content) = fs::read_to_string(file_path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("name") {
-                    if let Some(start) = trimmed.find('"') {
-                        if let Some(end) = trimmed.rfind('"') {
-                            if start < end {
-                                return Some(trimmed[start + 1..end].to_string());
-                            }
-                        }
-                    }
-                }
+    // meta.cpp has the Workshop title; mod.cpp is the fallback.
+    ["meta.cpp", "mod.cpp"].iter().find_map(|file| {
+        let content = fs::read(mod_path.join(file)).ok()?;
+        // Not every author saves these files as UTF-8.
+        name_in_config(&String::from_utf8_lossy(&content))
+    })
+}
+
+/// The value of `name = "...";`, unless it is empty or a stringtable key that
+/// only the game can translate
+fn name_in_config(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("name") {
+            return None;
+        }
+        let start = value.find('"')? + 1;
+        let end = value.rfind('"')?;
+        let name = value.get(start..end)?.trim();
+        (!name.is_empty() && !name.starts_with('$')).then(|| name.to_string())
+    })
+}
+
+/// Workshop titles by ID, from the links Steam makes in Arma's `!Workshop`
+/// folder (`@Title` pointing at the numbered download). A renamed mod can have
+/// several links, of which the newest is right.
+fn titles_from_steam_links(workshop_path: &Path) -> HashMap<String, String> {
+    let mut titles: HashMap<String, (SystemTime, String)> = HashMap::new();
+
+    for entry in fs::read_dir(workshop_path).into_iter().flatten().flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let id = target.file_name().unwrap_or_default().to_string_lossy();
+        let link = entry.file_name().to_string_lossy().to_string();
+        let title = link.trim_start_matches('@').trim();
+        if !is_workshop_id(&id) || title.is_empty() {
+            continue;
+        }
+
+        let made = fs::symlink_metadata(entry.path())
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        match titles.get(id.as_ref()) {
+            Some((newest, _)) if *newest >= made => {}
+            _ => {
+                titles.insert(id.to_string(), (made, title.to_string()));
             }
         }
-        None
-    };
-
-    // First try meta.cpp
-    let meta_path = mod_path.join("meta.cpp");
-    if meta_path.exists() {
-        if let Some(name) = extract_name_from_file(&meta_path) {
-            return Some(name);
-        }
     }
 
-    // Fallback to mod.cpp if meta.cpp doesn't exist or doesn't contain a name
-    let mod_cpp_path = mod_path.join("mod.cpp");
-    if mod_cpp_path.exists() {
-        if let Some(name) = extract_name_from_file(&mod_cpp_path) {
-            return Some(name);
-        }
-    }
-
-    None
+    titles
+        .into_iter()
+        .map(|(id, (_, title))| (id, title))
+        .collect()
 }
 
 fn get_last_modified(path: &Path) -> Option<String> {
@@ -337,9 +382,9 @@ pub fn scan_mods(
                     if entry.file_type().is_dir() && entry.path() != custom_path {
                         if let Some(name) = entry.file_name().to_str() {
                             // Check if it's a mod directory (starts with @ or is a numeric workshop ID)
-                            if name.starts_with('@') || name.chars().all(|c| c.is_ascii_digit()) {
+                            if name.starts_with('@') || is_workshop_id(name) {
                                 // Determine if it's a workshop mod or local mod based on name
-                                let mod_info = if name.chars().all(|c| c.is_ascii_digit()) {
+                                let mod_info = if is_workshop_id(name) {
                                     parse_custom_workshop_mod(entry.path())
                                 } else {
                                     parse_custom_local_mod(entry.path())
@@ -353,6 +398,13 @@ pub fn scan_mods(
                     }
                 }
             }
+        }
+    }
+
+    let titles = titles_from_steam_links(&workshop_path);
+    for info in &mut mods {
+        if let Some(title) = info.unnamed_workshop_id().and_then(|id| titles.get(id)) {
+            info.name = title.clone();
         }
     }
 
@@ -410,4 +462,68 @@ fn scan_steam_workshop_mods_with_path(steam_library_path: Option<String>) -> Opt
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_names_the_game_can_show() {
+        let name = |text: &str| name_in_config(text);
+        assert_eq!(
+            name("protocol = 1;\nname = \"CBA_A3\";").as_deref(),
+            Some("CBA_A3")
+        );
+        assert_eq!(name("  Name=\"Some Mod\";").as_deref(), Some("Some Mod"));
+        assert_eq!(name("nameShort = \"SM\";"), None);
+        assert_eq!(name("name = $STR_MOD_NAME;"), None);
+        assert_eq!(name("name = \"$STR_MOD_NAME\";"), None);
+        assert_eq!(name("name = \"\";"), None);
+    }
+
+    #[test]
+    fn lists_only_workshop_items_that_are_mods() {
+        let root = std::env::temp_dir().join(format!("forge-{}", uuid::Uuid::new_v4()));
+        let scenario = root.join("111");
+        let addon = root.join("222");
+        fs::create_dir_all(&scenario).unwrap();
+        fs::write(scenario.join("1_legacy.bin"), "").unwrap();
+        fs::create_dir_all(addon.join("Addons")).unwrap();
+        fs::write(addon.join("meta.cpp"), b"name = \"Caf\xe9\";").unwrap();
+
+        let (scenario, addon) = (parse_workshop_mod(&scenario), parse_workshop_mod(&addon));
+        let _ = fs::remove_dir_all(&root);
+        assert!(scenario.is_none());
+        assert!(addon.unwrap().name.starts_with("Caf"));
+    }
+
+    /// Lists this PC's mods: set FORGE_ARMA3 and FORGE_STEAM_LIBRARY, then
+    /// `cargo test -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs Arma 3 and Workshop mods"]
+    async fn names_every_installed_mod() {
+        let (Ok(arma3), Ok(library)) = (
+            std::env::var("FORGE_ARMA3"),
+            std::env::var("FORGE_STEAM_LIBRARY"),
+        ) else {
+            return;
+        };
+        let cache = std::env::temp_dir().join(format!("forge-{}.json", uuid::Uuid::new_v4()));
+
+        let mut mods = scan_mods(arma3, Some(library), None).unwrap();
+        let count = |mods: &[ModInfo]| {
+            mods.iter()
+                .filter(|m| m.unnamed_workshop_id().is_some())
+                .count()
+        };
+        println!("{} mods, {} without a name", mods.len(), count(&mods));
+        crate::workshop_names::fill_missing_names(&mut mods, &cache).await;
+        let _ = fs::remove_file(&cache);
+
+        for info in mods.iter().filter(|m| m.workshop_id.is_some()) {
+            println!("{} {}", info.workshop_id.as_deref().unwrap(), info.name);
+        }
+        assert_eq!(count(&mods), 0);
+    }
 }

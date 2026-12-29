@@ -89,6 +89,7 @@ interface ModUpdateInfo {
   needs_update: boolean;
   is_new_mod: boolean;
   download_url: string;
+  checksum?: string;
   size?: number;
 }
 

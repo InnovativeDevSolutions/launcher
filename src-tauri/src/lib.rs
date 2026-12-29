@@ -174,16 +174,21 @@ use mods::*;
 
 #[tauri::command]
 async fn scan_mods(
+    app_handle: AppHandle,
     arma3_directory: String,
     steam_library_path: Option<String>,
     custom_mods_directory: Option<String>,
 ) -> Result<Vec<ModInfo>, String> {
     // Run the potentially slow mod scanning operation in a separate thread
-    tokio::task::spawn_blocking(move || {
+    let mut mods = tokio::task::spawn_blocking(move || {
         mods::scan_mods(arma3_directory, steam_library_path, custom_mods_directory)
     })
     .await
-    .map_err(|e| format!("Failed to spawn mod scanning task: {}", e))?
+    .map_err(|e| format!("Failed to spawn mod scanning task: {}", e))??;
+
+    let names_path = get_settings_path(&app_handle)?.with_file_name("workshop_names.json");
+    workshop_names::fill_missing_names(&mut mods, &names_path).await;
+    Ok(mods)
 }
 
 // Mod Preset Management Commands
@@ -337,6 +342,7 @@ fn apply_mod_preset(preset: ModPreset) -> Result<Vec<String>, String> {
 mod app_updater;
 mod launcher;
 mod mod_updater;
+mod workshop_names;
 
 use app_updater::*;
 use mod_updater::*;
