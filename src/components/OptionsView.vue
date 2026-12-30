@@ -116,7 +116,7 @@
               </div>
             </label>
             <div class="help-text">
-              When enabled, Forge framework mods will be automatically checked for updates when you visit the Mods section. Updates are applied automatically after a brief delay. This only affects custom Forge mods hosted on Google Cloud Storage, not Steam Workshop mods.
+              When enabled, Forge framework mods will be automatically checked for updates when you visit the Mods section. Updates are applied automatically after a brief delay. This only affects the Forge mods, which come from the latest Forge release on GitHub, not Steam Workshop mods.
             </div>
           </div>
           
